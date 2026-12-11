@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented here.
 
+## 1.6.0 - 2026-12-11
+
+- **Higher frame rates with less CPU.** The mirror uses two MIT-SHM
+  segments and reuses one as soon as the server reports that it finished
+  reading the other, instead of waiting for every copy; XWayland, which
+  never sends that report, falls back to one `XSync` per reused segment.
+  With a quality preset only the damaged rectangle is box-filtered and
+  pushed, so a moving cursor no longer costs a full 4K downscale.  An
+  exposed window is repainted in full, so losing its contents can no longer
+  leave a black mirror.
+- **An idle bridge no longer wakes 60 times per second**, and the portal
+  backend waits for its PipeWire node with a condition variable instead of
+  polling every 50 ms.
+- **Fatal errors now exit non-zero**, so systemd restarts a failed bridge;
+  only a requested stop exits 0.
+- **Control commands refuse to guess when several instances run.**
+  `--status`, `--reselect`, `--quit` and `--search` used to pick the first
+  bridge they found; with `--allow-multiple` they now report the ambiguity
+  and exit non-zero instead of controlling a random instance.
+- The tray and the portal client share one set of D-Bus `a{sv}` builders,
+  which also sanitises titles before libdbus can abort on invalid UTF-8.
+- **Tests and CI:** an X11 integration test (MIT-SHM, quality cap, damage
+  upload), a command-line smoke test, and the X11 test runs under Xvfb in
+  both CI jobs.
+
 ## 1.5.0 - 2026-11-27
 
 - **Quality and frame-rate settings.**  The tray menu gained

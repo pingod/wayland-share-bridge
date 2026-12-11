@@ -46,7 +46,9 @@ missing, the bridge prints a note and uses the portal.
   ```
 
   Use `--allow-multiple`, or control the running one with `--status`,
-  `--reselect`, `--quit`.
+  `--reselect`, `--quit`.  Control commands cannot choose between several
+  instances: with `--allow-multiple` they refuse and exit non-zero, so stop
+  the extra instances first.
 
 ## The menu opens but clicking an entry does nothing
 
