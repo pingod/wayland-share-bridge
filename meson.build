@@ -60,6 +60,7 @@ endforeach
 sources = files([
     'src/main.c',
     'src/dbus_handler.c',
+    'src/dbus_util.c',
     'src/i18n.c',
     'src/hypr_rule.c',
     'src/image_convert.c',
@@ -72,10 +73,10 @@ sources = files([
     'src/state_file.c',
 ])
 
-executable('wayland-share-bridge',
-           sources + generated,
-           dependencies : deps,
-           install : true)
+bridge = executable('wayland-share-bridge',
+                    sources + generated,
+                    dependencies : deps,
+                    install : true)
 
 install_data('data/wayland-share-bridge-launch',
              install_dir : get_option('bindir'),
@@ -110,3 +111,23 @@ unit_tests = executable('unit-tests',
                         include_directories : 'src')
 
 test('unit', unit_tests, timeout : 120)
+
+# The X11 test needs a server; it skips itself when DISPLAY does not work
+# (CI runs it under xvfb-run).
+x11_tests = executable('x11-tests',
+                       files([
+                           'tests/x11.c',
+                           'src/x11_handler.c',
+                           'src/image_convert.c',
+                       ]),
+                       dependencies : [
+                           dependency('x11'),
+                           dependency('xext'),
+                           dependency('xfixes'),
+                       ],
+                       include_directories : 'src')
+
+test('x11', x11_tests, timeout : 120)
+
+cli_tests = find_program('tests/cli.sh')
+test('cli', cli_tests, args : [bridge.full_path()], timeout : 60)

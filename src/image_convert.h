@@ -38,4 +38,18 @@ int image_convert_scaled(unsigned char *dst, unsigned int dst_w, unsigned int ds
 			 int src_x, int src_y, unsigned int width, unsigned int height,
 			 int swap_rb, int transform);
 
+/*
+ * Recomputes only dst[dst_x0..dst_x1) x [dst_y0..dst_y1) of the scaled
+ * conversion.  Used to refresh the damage rectangle of a downscaled mirror
+ * without filtering the whole frame again.  The output matches the same
+ * pixels image_convert_scaled() would produce.
+ */
+int image_convert_scaled_region(unsigned char *dst, unsigned int dst_w, unsigned int dst_h,
+				size_t dst_stride,
+				unsigned int dst_x0, unsigned int dst_y0,
+				unsigned int dst_x1, unsigned int dst_y1,
+				const unsigned char *src, size_t src_size, int src_stride,
+				int src_x, int src_y, unsigned int width, unsigned int height,
+				int swap_rb, int transform);
+
 #endif /* IMAGE_CONVERT_H */

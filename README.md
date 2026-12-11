@@ -287,9 +287,10 @@ More: [docs/troubleshooting.md](docs/troubleshooting.md) and
   just that rectangle of the screen.  The portal backend cannot crop.
 - Audio is out of scope; share audio with your application's own options.
 - Window capture mirrors the window contents, not its decorations.
-- The frame loop paints at ~30 Hz.  Damage rectangles are only pushed to the
-  X server; the mirror window uses MIT-SHM when the server supports it, so a
-  4K share no longer copies every frame through the X11 socket.
+- The frame rate follows **Frame rate ▸** (or `--fps`, 5..60, default 30).
+  Damage rectangles are only pushed to the X server; the mirror uses
+  double-buffered MIT-SHM when the server supports it, so a 4K share does not
+  copy whole frames through the X11 socket.
 - Rotated outputs are un-rotated according to the transform the compositor
   reports; a rotated monitor should be verified once after a compositor
   upgrade.

@@ -96,9 +96,10 @@ See [hyprland.md](hyprland.md).
 
 ## High CPU / latency
 
-- Frame rate is capped at ~30 Hz; cost grows with resolution.  Only changed
-  rectangles are pushed to the X server and MIT-SHM is used when available,
-  so the X11 side no longer copies whole frames through the socket.
+- The frame rate follows **Frame rate ▸** (or `--fps`, 5..60, default 30);
+  cost grows with resolution.  Only changed rectangles are pushed to the X
+  server and double-buffered MIT-SHM is used when available, so the X11 side
+  no longer copies whole frames through the socket.
 - Mirror a window instead of a 4K monitor if possible.
 - Use `--source=screen:...` with the smallest monitor you need.
 

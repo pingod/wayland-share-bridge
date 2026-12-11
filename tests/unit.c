@@ -330,6 +330,57 @@ static void test_image_convert_scaled(void) {
 				   0, 0, 4, 2, 0, 0) != 0, "zero stride rejected");
 }
 
+/*
+ * The damage path re-filters only a sub-rectangle; those pixels must match
+ * what the full conversion produced, and the rest of the image must stay
+ * untouched.
+ */
+static void test_image_convert_scaled_region(void) {
+	static const unsigned char reds[8] = { 0, 10, 20, 30, 40, 50, 60, 70 };
+	unsigned char source[4 * 2 * 4];
+	unsigned char full[2 * 4];
+	unsigned char partial[2 * 4];
+	unsigned int i;
+
+	for(i = 0; i < 8; i++) {
+		source[i * 4 + 0] = reds[i];
+		source[i * 4 + 1] = 0x10;
+		source[i * 4 + 2] = 0x20;
+		source[i * 4 + 3] = 0x00;
+	}
+
+	CHECK(image_convert_scaled(full, 2, 1, 8, source, sizeof(source), 16,
+				   0, 0, 4, 2, 0, 0) == 0, "full scaled conversion");
+
+	/* Only the second pixel: the first one must keep its old content. */
+	memset(partial, 0xaa, sizeof(partial));
+	CHECK(image_convert_scaled_region(partial, 2, 1, 8, 1, 0, 2, 1,
+					  source, sizeof(source), 16,
+					  0, 0, 4, 2, 0, 0) == 0,
+	      "partial scaled conversion");
+	CHECK(memcmp(partial + 4, full + 4, 4) == 0, "partial pixel matches full");
+	CHECK(partial[0] == 0xaa && partial[1] == 0xaa &&
+	      partial[2] == 0xaa && partial[3] == 0xaa,
+	      "untouched pixel outside the region");
+
+	/* A region covering everything is the full conversion. */
+	memset(partial, 0xaa, sizeof(partial));
+	CHECK(image_convert_scaled_region(partial, 2, 1, 8, 0, 0, 2, 1,
+					  source, sizeof(source), 16,
+					  0, 0, 4, 2, 0, 0) == 0,
+	      "full-region scaled conversion");
+	CHECK(memcmp(partial, full, sizeof(full)) == 0, "full region matches");
+
+	CHECK(image_convert_scaled_region(partial, 2, 1, 8, 2, 0, 1, 1,
+					  source, sizeof(source), 16,
+					  0, 0, 4, 2, 0, 0) != 0,
+	      "reversed region rejected");
+	CHECK(image_convert_scaled_region(NULL, 2, 1, 8, 0, 0, 2, 1,
+					  source, sizeof(source), 16,
+					  0, 0, 4, 2, 0, 0) != 0,
+	      "NULL destination rejected");
+}
+
 static char *make_temp_dir(void) {
 	char template[] = "/tmp/wsb-test-XXXXXX";
 	char *dir = mkdtemp(template);
@@ -417,6 +468,7 @@ int main(void) {
 	test_hypr_visibility_rule();
 	test_image_convert();
 	test_image_convert_scaled();
+	test_image_convert_scaled_region();
 	test_state_file();
 
 	if(failures) {

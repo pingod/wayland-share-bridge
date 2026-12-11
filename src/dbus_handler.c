@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "dbus_handler.h"
+#include "dbus_util.h"
 #include "state_file.h"
 #include "util.h"
 
@@ -36,28 +37,6 @@ static const char *next_handle_token(const char *what) {
 	snprintf(token, sizeof(token), "wayland_share_%s_%u", what, ++token_counter);
 
 	return token;
-}
-
-static void append_dict_entry_string(DBusMessageIter *dict, const char *key, const char *value) {
-	DBusMessageIter entry, variant;
-
-	dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-	dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
-	dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &variant);
-	dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &value);
-	dbus_message_iter_close_container(&entry, &variant);
-	dbus_message_iter_close_container(dict, &entry);
-}
-
-static void append_dict_entry_uint(DBusMessageIter *dict, const char *key, uint32_t value) {
-	DBusMessageIter entry, variant;
-
-	dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-	dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
-	dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "u", &variant);
-	dbus_message_iter_append_basic(&variant, DBUS_TYPE_UINT32, &value);
-	dbus_message_iter_close_container(&entry, &variant);
-	dbus_message_iter_close_container(dict, &entry);
 }
 
 static int stop_requested(struct ddata *data) {

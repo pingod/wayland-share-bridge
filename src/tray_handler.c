@@ -20,6 +20,7 @@
 
 #include <dbus/dbus.h>
 
+#include "dbus_util.h"
 #include "i18n.h"
 #include "source_spec.h"
 #include "tray_handler.h"
@@ -106,46 +107,6 @@ struct tray {
 	char version[32];
 	char status[256];
 };
-
-static void append_dict_entry_string(DBusMessageIter *dict, const char *key, const char *value) {
-	DBusMessageIter entry, variant;
-	char safe[512];
-
-	/* libdbus aborts the process on invalid UTF-8; never trust the caller. */
-	utf8_copy(safe, sizeof(safe), value ? value : "");
-	value = safe;
-
-	dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-	dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
-	dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &variant);
-	dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &value);
-	dbus_message_iter_close_container(&entry, &variant);
-	dbus_message_iter_close_container(dict, &entry);
-}
-
-static void append_dict_entry_bool(DBusMessageIter *dict, const char *key, int value) {
-	DBusMessageIter entry, variant;
-	dbus_bool_t boolean = value ? TRUE : FALSE;
-
-	dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-	dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
-	dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "b", &variant);
-	dbus_message_iter_append_basic(&variant, DBUS_TYPE_BOOLEAN, &boolean);
-	dbus_message_iter_close_container(&entry, &variant);
-	dbus_message_iter_close_container(dict, &entry);
-}
-
-static void append_dict_entry_int(DBusMessageIter *dict, const char *key, int value) {
-	DBusMessageIter entry, variant;
-	dbus_int32_t number = value;
-
-	dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-	dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
-	dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "i", &variant);
-	dbus_message_iter_append_basic(&variant, DBUS_TYPE_INT32, &number);
-	dbus_message_iter_close_container(&entry, &variant);
-	dbus_message_iter_close_container(dict, &entry);
-}
 
 static void append_menu_item_ex(DBusMessageIter *children, int32_t id, const char *label,
 				 int separator, int submenu, int enabled) {
@@ -1640,12 +1601,15 @@ void thandler_destroy(struct tray *tray) {
 	free(tray);
 }
 
-static char *find_control_name(DBusConnection *con) {
+static char *find_control_name(DBusConnection *con, int *instances) {
 	DBusError error;
 	DBusMessage *msg, *reply;
 	DBusMessageIter iter, names;
 	char *found = NULL;
+	int matches = 0;
 
+	if(instances)
+		*instances = 0;
 	dbus_error_init(&error);
 	msg = dbus_message_new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
 					   "org.freedesktop.DBus", "ListNames");
@@ -1665,14 +1629,17 @@ static char *find_control_name(DBusConnection *con) {
 
 			dbus_message_iter_get_basic(&names, &name);
 			if(name && !strncmp(name, CONTROL_NAME_PREFIX "-", strlen(CONTROL_NAME_PREFIX "-"))) {
-				found = strdup(name);
-				break;
+				if(matches == 0)
+					found = strdup(name);
+				matches++;
 			}
 			dbus_message_iter_next(&names);
 		}
 	}
 
 	dbus_message_unref(reply);
+	if(instances)
+		*instances = matches;
 
 	return found;
 }
@@ -1690,7 +1657,7 @@ int tcontrol_is_running(void) {
 		return 0;
 	}
 
-	name = find_control_name(con);
+	name = find_control_name(con, NULL);
 	if(name) {
 		found = 1;
 		free(name);
@@ -1706,6 +1673,7 @@ int tcontrol_request(const char *method, const char *argument, char **reply_text
 	DBusConnection *con;
 	DBusMessage *msg, *reply;
 	char *name;
+	int instances = 0;
 	int result = 1;
 
 	if(reply_text)
@@ -1720,7 +1688,20 @@ int tcontrol_request(const char *method, const char *argument, char **reply_text
 		return 1;
 	}
 
-	name = find_control_name(con);
+	name = find_control_name(con, &instances);
+	if(instances > 1) {
+		/* --allow-multiple makes the well-known control name ambiguous;
+		 * picking the first one would silently control a random bridge. */
+		fprintf(stderr,
+			"%d wayland-share-bridge instances are running; the control command "
+			"cannot choose one.\n"
+			"Stop the extra instances first (--allow-multiple disables this "
+			"interface).\n",
+			instances);
+		free(name);
+		dbus_connection_unref(con);
+		return 1;
+	}
 	if(!name) {
 		fprintf(stderr, "No running wayland-share-bridge instance found\n");
 		dbus_connection_unref(con);

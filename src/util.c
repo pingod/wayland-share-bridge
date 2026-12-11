@@ -15,9 +15,17 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "util.h"
+
+uint32_t now_ms(void) {
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint32_t) (ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL);
+}
 
 /*
  * Decodes one UTF-8 sequence.  *length is set to the number of bytes used,

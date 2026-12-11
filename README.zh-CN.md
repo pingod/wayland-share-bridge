@@ -241,8 +241,9 @@ hyprctl eval 'hl.window_rule({ name = "wayland-share-bridge-hidden",
 - 区域抓屏只在直连后端可用：`--source=region:DP-2,X,Y,W,H`。
 - 不处理音频；请用应用自身的音频共享选项。
 - 窗口抓屏镜像的是窗口内容，不含窗口装饰。
-- 帧循环约 30 Hz；只把合成器上报的脏矩形推给 X server，服务器支持
-  MIT-SHM 时不再经 X11 socket 拷贝整帧。
+- 帧率由 **Frame rate ▸**（或 `--fps`，5..60，默认 30）决定；只把合成器上报的
+  脏矩形推给 X server，服务器支持 MIT-SHM 时使用双缓冲，不再经 X11 socket
+  传整帧。
 - 旋转屏按合成器上报的 transform 旋转；合成器升级后建议再看一眼画面方向。
 - 记住的“窗口”源绑定具体窗口：应用重启后该源就不存在了，桥接会以未共享状态
   启动；记住的“整屏”源不受影响。

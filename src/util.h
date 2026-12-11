@@ -3,6 +3,11 @@
 #define UTIL_H
 
 #include <stddef.h>
+#include <stdint.h>
+
+/* Monotonic milliseconds; the 32-bit wraparound is handled by callers that
+ * compare with (int32_t) (now - then). */
+uint32_t now_ms(void);
 
 /*
  * Copies src into dst (size bytes) without ever splitting a UTF-8 code

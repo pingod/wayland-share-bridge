@@ -2,6 +2,7 @@
 #ifndef PIPEWIRE_HANDLER_H
 #define PIPEWIRE_HANDLER_H
 
+#include <pthread.h>
 #include <stdint.h>
 
 #include <pipewire/pipewire.h>
@@ -17,6 +18,11 @@ struct pdata {
 	int failed;
 	/* Set when the stream stops or reports an error. */
 	int lost;
+
+	/* Signalled when the registry delivered the node (stream or failure);
+	 * the wait below is woken by the PipeWire thread instead of polling. */
+	pthread_mutex_t lock;
+	pthread_cond_t node_seen;
 
 	struct pw_thread_loop *loop;
 	struct pw_context *context;

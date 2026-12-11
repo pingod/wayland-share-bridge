@@ -3,7 +3,7 @@
  * image_convert.c - copy/rotate/swap a captured frame into the X11 image.
  *
  * The conversion is kept free of Xlib and PipeWire so tests/ can verify the
- * rotation and crop arithmetic on small synthetic frames.
+ * rotation, crop and scaling arithmetic on small synthetic frames.
  */
 
 #include <stdint.h>
@@ -17,6 +17,18 @@ static void clear_image(unsigned char *dst, unsigned int dst_w, unsigned int dst
 
 	for(y = 0; y < dst_h; y++)
 		memset(dst + (size_t) y * dst_stride, 0, (size_t) dst_w * 4);
+}
+
+static void clear_rect(unsigned char *dst, size_t dst_stride,
+		       unsigned int x0, unsigned int y0,
+		       unsigned int x1, unsigned int y1) {
+	unsigned int y;
+
+	if(x1 <= x0)
+		return;
+	for(y = y0; y < y1; y++)
+		memset(dst + (size_t) y * dst_stride + (size_t) x0 * 4, 0,
+		       (size_t) (x1 - x0) * 4);
 }
 
 static void copy_pixel(unsigned char *dst, const unsigned char *src, int swap_rb) {
@@ -180,59 +192,31 @@ static void sample_range(unsigned int index, unsigned int out, unsigned int dst,
 		*last = *first + 1;
 }
 
-int image_convert_scaled(unsigned char *dst, unsigned int dst_w, unsigned int dst_h,
-			 size_t dst_stride,
-			 const unsigned char *src, size_t src_size, int src_stride,
-			 int src_x, int src_y, unsigned int width, unsigned int height,
-			 int swap_rb, int transform) {
-	int rotated, cols_avail, rows_avail;
-	unsigned int out_w, out_h, x, y;
+/*
+ * Box-filters the source rectangle into dst[x0..x1) x [y0..y1).  out_w/out_h
+ * are the source's size after rotation; the destination as a whole is
+ * dst_w x dst_h, so the same sample_range() is used for a full and a partial
+ * conversion.
+ */
+static void scaled_loop(unsigned char *dst, unsigned int dst_w, unsigned int dst_h,
+			size_t dst_stride,
+			unsigned int x0, unsigned int y0,
+			unsigned int x1, unsigned int y1,
+			const unsigned char *src, int src_stride,
+			int src_x, int src_y, unsigned int width, unsigned int height,
+			unsigned int out_w, unsigned int out_h,
+			int swap_rb, int transform) {
+	unsigned int x, y;
 
-	if(!dst || !src || dst_w == 0 || dst_h == 0 || dst_stride < (size_t) dst_w * 4)
-		return -1;
-	if(src_stride <= 0 || src_size == 0)
-		return -1;
-	if(transform < 0 || transform > 7)
-		transform = 0;
-
-	cols_avail = src_stride / 4;
-	rows_avail = (int) (src_size / (size_t) src_stride);
-	if(src_x < 0)
-		src_x = 0;
-	if(src_y < 0)
-		src_y = 0;
-	if(src_x >= cols_avail || src_y >= rows_avail) {
-		clear_image(dst, dst_w, dst_h, dst_stride);
-		return 0;
-	}
-
-	if(width > (unsigned int) (cols_avail - src_x))
-		width = (unsigned int) (cols_avail - src_x);
-	if(height > (unsigned int) (rows_avail - src_y))
-		height = (unsigned int) (rows_avail - src_y);
-
-	rotated = (transform == 1 || transform == 3 ||
-		   transform == 5 || transform == 7);
-	out_w = rotated ? height : width;
-	out_h = rotated ? width : height;
-	if(out_w == 0 || out_h == 0) {
-		clear_image(dst, dst_w, dst_h, dst_stride);
-		return 0;
-	}
-
-	if(dst_w == out_w && dst_h == out_h)
-		return image_convert(dst, dst_w, dst_h, dst_stride,
-				     src, src_size, src_stride,
-				     src_x, src_y, width, height, swap_rb, transform);
-
-	for(y = 0; y < dst_h; y++) {
-		unsigned char *d = dst + (size_t) y * dst_stride;
+	for(y = y0; y < y1; y++) {
+		unsigned char *row = dst + (size_t) y * dst_stride;
 		unsigned int ry0, ry1, ry;
 
 		sample_range(y, out_h, dst_h, &ry0, &ry1);
-		for(x = 0; x < dst_w; x++) {
+		for(x = x0; x < x1; x++) {
 			unsigned int rx0, rx1, rx, sum[3] = { 0, 0, 0 };
 			unsigned int count = 0;
+			unsigned char *d = row + (size_t) x * 4;
 
 			sample_range(x, out_w, dst_w, &rx0, &rx1);
 			for(ry = ry0; ry < ry1; ry++) {
@@ -271,9 +255,107 @@ int image_convert_scaled(unsigned char *dst, unsigned int dst_w, unsigned int ds
 				d[2] = (unsigned char) sum[2];
 			}
 			d[3] = 0xff;
-			d += 4;
 		}
 	}
+}
 
+int image_convert_scaled(unsigned char *dst, unsigned int dst_w, unsigned int dst_h,
+			 size_t dst_stride,
+			 const unsigned char *src, size_t src_size, int src_stride,
+			 int src_x, int src_y, unsigned int width, unsigned int height,
+			 int swap_rb, int transform) {
+	int rotated, cols_avail, rows_avail;
+	unsigned int out_w, out_h;
+
+	if(!dst || !src || dst_w == 0 || dst_h == 0 || dst_stride < (size_t) dst_w * 4)
+		return -1;
+	if(src_stride <= 0 || src_size == 0)
+		return -1;
+	if(transform < 0 || transform > 7)
+		transform = 0;
+
+	cols_avail = src_stride / 4;
+	rows_avail = (int) (src_size / (size_t) src_stride);
+	if(src_x < 0)
+		src_x = 0;
+	if(src_y < 0)
+		src_y = 0;
+	if(src_x >= cols_avail || src_y >= rows_avail) {
+		clear_image(dst, dst_w, dst_h, dst_stride);
+		return 0;
+	}
+
+	if(width > (unsigned int) (cols_avail - src_x))
+		width = (unsigned int) (cols_avail - src_x);
+	if(height > (unsigned int) (rows_avail - src_y))
+		height = (unsigned int) (rows_avail - src_y);
+
+	rotated = (transform == 1 || transform == 3 ||
+		   transform == 5 || transform == 7);
+	out_w = rotated ? height : width;
+	out_h = rotated ? width : height;
+	if(out_w == 0 || out_h == 0) {
+		clear_image(dst, dst_w, dst_h, dst_stride);
+		return 0;
+	}
+
+	if(dst_w == out_w && dst_h == out_h)
+		return image_convert(dst, dst_w, dst_h, dst_stride,
+				     src, src_size, src_stride,
+				     src_x, src_y, width, height, swap_rb, transform);
+
+	scaled_loop(dst, dst_w, dst_h, dst_stride, 0, 0, dst_w, dst_h,
+		    src, src_stride, src_x, src_y, width, height, out_w, out_h,
+		    swap_rb, transform);
+	return 0;
+}
+
+int image_convert_scaled_region(unsigned char *dst, unsigned int dst_w, unsigned int dst_h,
+				size_t dst_stride,
+				unsigned int dst_x0, unsigned int dst_y0,
+				unsigned int dst_x1, unsigned int dst_y1,
+				const unsigned char *src, size_t src_size, int src_stride,
+				int src_x, int src_y, unsigned int width, unsigned int height,
+				int swap_rb, int transform) {
+	int rotated, cols_avail, rows_avail;
+	unsigned int out_w, out_h;
+
+	if(!dst || !src || dst_w == 0 || dst_h == 0 || dst_stride < (size_t) dst_w * 4)
+		return -1;
+	if(src_stride <= 0 || src_size == 0)
+		return -1;
+	if(transform < 0 || transform > 7)
+		transform = 0;
+	if(dst_x0 > dst_x1 || dst_y0 > dst_y1 || dst_x1 > dst_w || dst_y1 > dst_h)
+		return -1;
+
+	cols_avail = src_stride / 4;
+	rows_avail = (int) (src_size / (size_t) src_stride);
+	if(src_x < 0)
+		src_x = 0;
+	if(src_y < 0)
+		src_y = 0;
+	if(src_x >= cols_avail || src_y >= rows_avail) {
+		clear_rect(dst, dst_stride, dst_x0, dst_y0, dst_x1, dst_y1);
+		return 0;
+	}
+
+	if(width > (unsigned int) (cols_avail - src_x))
+		width = (unsigned int) (cols_avail - src_x);
+	if(height > (unsigned int) (rows_avail - src_y))
+		height = (unsigned int) (rows_avail - src_y);
+
+	rotated = (transform == 1 || transform == 3 ||
+		   transform == 5 || transform == 7);
+	out_w = rotated ? height : width;
+	out_h = rotated ? width : height;
+	if(out_w == 0 || out_h == 0) {
+		clear_rect(dst, dst_stride, dst_x0, dst_y0, dst_x1, dst_y1);
+		return 0;
+	}
+
+	scaled_loop(dst, dst_w, dst_h, dst_stride, dst_x0, dst_y0, dst_x1, dst_y1,
+		    src, src_stride, src_x, src_y, width, height, out_w, out_h,
+		    swap_rb, transform);
 	return 0;
 }

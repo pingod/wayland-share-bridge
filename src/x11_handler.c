@@ -4,14 +4,22 @@
  *
  * Creates a plain X11 window that X11 clients (WPS Office, Zoom, Feishu,
  * Electron apps, ...) can see and capture, then paints every received frame
- * into it.  When the server supports MIT-SHM the frame is shared with the
- * server instead of being copied through the X11 socket; otherwise plain
- * XPutImage() is used.
+ * into it.  When the server supports MIT-SHM two segments are used, so the
+ * server can copy one frame while the next one is being converted;
+ * otherwise plain XPutImage() is used.
+ *
+ * The PipeWire backend delivers frames from its own thread while the event
+ * loop keeps touching the window, so the image state is protected by one
+ * mutex.  The lock is also where a frame waits for the server to release the
+ * segment it was presented from.
  */
 
+#include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <X11/Xatom.h>
@@ -24,6 +32,9 @@
 
 #include "image_convert.h"
 #include "x11_handler.h"
+
+/* How long a presentation may wait for the ShmCompletion event. */
+#define SHM_WAIT_MS 100
 
 /*
  * The default Xlib error handler exits the process.  A BadLength (an
@@ -127,40 +138,100 @@ static void set_input_region(Display *dpy, Window win, int interactive,
 	XFixesDestroyRegion(dpy, region);
 }
 
-static void shm_release(struct xdata *data) {
-	if(data->shm_attached) {
+/* ------------------------------------------------------------------ */
+/* frame buffers                                                      */
+
+/*
+ * Drops one slot: the image, the shared segment and the mapping.  A malloc'd
+ * buffer belongs to the XImage and is freed by XDestroyImage().
+ */
+static void slot_release(struct xdata *data, struct xshm_slot *slot) {
+	int owned = 0;
+
+	if(slot->image) {
+		if(slot->addr) {
+			slot->image->data = NULL;	/* pixels belong to the segment */
+		} else {
+			owned = 1;	/* XDestroyImage() frees the malloc'd buffer */
+		}
+		XDestroyImage(slot->image);
+		slot->image = NULL;
+	}
+	if(!owned && !slot->addr && slot->buffer)
+		free(slot->buffer);	/* XCreateImage() never took ownership */
+	if(slot->attached) {
 		XSync(data->display, False);
-		XShmDetach(data->display, &data->shminfo);
-		data->shm_attached = 0;
+		XShmDetach(data->display, &slot->info);
+		slot->attached = 0;
 	}
-	if(data->shm_addr) {
-		shmdt(data->shm_addr);
-		data->shm_addr = NULL;
+	if(slot->addr) {
+		shmdt(slot->addr);
+		slot->addr = NULL;
 	}
-	if(data->shminfo.shmid >= 0) {
-		shmctl(data->shminfo.shmid, IPC_RMID, NULL);
-		data->shminfo.shmid = -1;
+	if(slot->info.shmid >= 0) {
+		shmctl(slot->info.shmid, IPC_RMID, NULL);
+		slot->info.shmid = -1;
 	}
+	slot->buffer = NULL;
+	slot->busy = 0;
 }
 
 static void image_free(struct xdata *data) {
-	if(!data->image)
-		return;
-
-	if(data->shm_addr) {
-		/* The pixels belong to the segment, not to Xlib. */
-		data->image->data = NULL;
-		XDestroyImage(data->image);
-	} else {
-		XDestroyImage(data->image);	/* also frees data->buffer */
-	}
+	slot_release(data, &data->slots[0]);
+	slot_release(data, &data->slots[1]);
 	data->image = NULL;
 	data->buffer = NULL;
-	shm_release(data);
+	data->back = 0;
+	data->full_frame = 0;
+}
+
+/* Makes the other slot the conversion target of the next frame. */
+static void advance_back(struct xdata *data) {
+	data->back ^= 1;
+	data->image = data->slots[data->back].image;
+	data->buffer = data->slots[data->back].buffer;
+}
+
+/*
+ * The server copies from the segment asynchronously; the ShmCompletion event
+ * says when it is done.  XWayland never sends that event and copies
+ * synchronously, so after the first wait without a completion the segments are
+ * freed with XSync() instead of paying the timeout for every other frame.
+ */
+static void free_slots_locked(struct xdata *data) {
+	XSync(data->display, False);
+	data->slots[0].busy = 0;
+	data->slots[1].busy = 0;
+	pthread_cond_broadcast(&data->presented);
+}
+
+static void wait_slot_locked(struct xdata *data, struct xshm_slot *slot) {
+	struct timespec deadline;
+
+	if(!slot->busy)
+		return;
+
+	data->shm_waits++;
+	if(data->shm_completions == 0) {
+		free_slots_locked(data);
+		return;
+	}
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_nsec += SHM_WAIT_MS * 1000000L;
+	if(deadline.tv_nsec >= 1000000000L) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= 1000000000L;
+	}
+	while(slot->busy) {
+		if(pthread_cond_timedwait(&data->presented, &data->lock, &deadline) != 0)
+			break;
+	}
+	if(slot->busy)
+		free_slots_locked(data);
 }
 
 /* XShmAttach() reports server side failures asynchronously. */
-static int shm_attach_failed;
+static _Thread_local int shm_attach_failed;
 
 static int shm_error_handler(Display *display, XErrorEvent *event) {
 	(void) display;
@@ -169,40 +240,39 @@ static int shm_error_handler(Display *display, XErrorEvent *event) {
 	return 0;
 }
 
-static int shm_image_alloc(struct xdata *data, unsigned int width, unsigned int height,
-			   size_t bytes) {
+static int shm_slot_alloc(struct xdata *data, struct xshm_slot *slot,
+			  unsigned int width, unsigned int height, size_t bytes) {
 	Visual *visual = DefaultVisual(data->display, DefaultScreen(data->display));
 	int depth = DefaultDepth(data->display, DefaultScreen(data->display));
 	int (*old_handler)(Display *, XErrorEvent *);
 
-	data->shminfo.shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
-	if(data->shminfo.shmid < 0)
+	slot->info.shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+	if(slot->info.shmid < 0)
 		return -1;
 
-	data->shminfo.shmaddr = shmat(data->shminfo.shmid, NULL, 0);
-	if(data->shminfo.shmaddr == (char *) -1) {
-		data->shminfo.shmaddr = NULL;
+	slot->info.shmaddr = shmat(slot->info.shmid, NULL, 0);
+	if(slot->info.shmaddr == (char *) -1) {
+		slot->info.shmaddr = NULL;
 		return -1;
 	}
-	data->shminfo.readOnly = False;
+	slot->info.readOnly = False;
 
 	shm_attach_failed = 0;
 	old_handler = XSetErrorHandler(shm_error_handler);
-	XShmAttach(data->display, &data->shminfo);
+	XShmAttach(data->display, &slot->info);
 	XSync(data->display, False);
 	XSetErrorHandler(old_handler);
 	if(shm_attach_failed)
 		return -1;
 
-	data->shm_attached = 1;
-	data->shm_addr = data->shminfo.shmaddr;
-	data->image = XShmCreateImage(data->display, visual, depth, ZPixmap,
-				      data->shminfo.shmaddr, &data->shminfo,
-				      width, height);
-	if(!data->image || !data->image->data)
+	slot->attached = 1;
+	slot->addr = slot->info.shmaddr;
+	slot->image = XShmCreateImage(data->display, visual, depth, ZPixmap,
+				      slot->addr, &slot->info, width, height);
+	if(!slot->image || !slot->image->data)
 		return -1;
 
-	data->buffer = (uint32_t *) data->image->data;
+	slot->buffer = (uint32_t *) slot->image->data;
 	return 0;
 }
 
@@ -210,36 +280,51 @@ static int image_alloc(struct xdata *data, unsigned int width, unsigned int heig
 	size_t bytes = (size_t) width * height * 4;
 	Visual *visual = DefaultVisual(data->display, DefaultScreen(data->display));
 	int depth = DefaultDepth(data->display, DefaultScreen(data->display));
+	int i;
 
 	if(bytes == 0)
 		return -1;
 
-	if(data->use_shm && shm_image_alloc(data, width, height, bytes) == 0)
-		return 0;
+	image_free(data);
 
-	if(data->image) {
-		data->image->data = NULL;
-		XDestroyImage(data->image);
-		data->image = NULL;
-	}
-	data->buffer = NULL;
-	shm_release(data);
-	/* One failure is enough; do not retry SHM for every resize. */
-	data->use_shm = 0;
+	if(data->use_shm) {
+		int ok = 1;
 
-	data->buffer = malloc(bytes);
-	if(!data->buffer)
-		return -1;
-
-	data->image = XCreateImage(data->display, visual, depth, ZPixmap, 0,
-				   (char *) data->buffer, width, height, 32, 0);
-	if(!data->image) {
-		free(data->buffer);
-		data->buffer = NULL;
-		return -1;
+		for(i = 0; i < 2; i++) {
+			if(shm_slot_alloc(data, &data->slots[i], width, height, bytes) != 0) {
+				ok = 0;
+				break;
+			}
+		}
+		if(ok) {
+			data->image = data->slots[0].image;
+			data->buffer = data->slots[0].buffer;
+			return 0;
+		}
+		image_free(data);
+		/* One failure is enough; do not retry SHM for every resize. */
+		data->use_shm = 0;
 	}
 
+	for(i = 0; i < 2; i++) {
+		struct xshm_slot *slot = &data->slots[i];
+
+		slot->buffer = malloc(bytes);
+		if(!slot->buffer)
+			goto fail;
+		slot->image = XCreateImage(data->display, visual, depth, ZPixmap, 0,
+					   (char *) slot->buffer, width, height, 32, 0);
+		if(!slot->image)
+			goto fail;
+	}
+
+	data->image = data->slots[0].image;
+	data->buffer = data->slots[0].buffer;
 	return 0;
+
+fail:
+	image_free(data);
+	return -1;
 }
 
 struct xdata *xhandler_init(const struct options *opts) {
@@ -247,8 +332,6 @@ struct xdata *xhandler_init(const struct options *opts) {
 	XSetWindowAttributes attrs;
 	XClassHint class_hint;
 
-	/* The PipeWire thread paints through the same Display as the main
-	 * loop, so Xlib must serialise access to it. */
 	if(!XInitThreads()) {
 		fprintf(stderr, "Cannot initialise Xlib threading support\n");
 		return NULL;
@@ -259,16 +342,35 @@ struct xdata *xhandler_init(const struct options *opts) {
 	data = calloc(1, sizeof(struct xdata));
 	if(!data)
 		return NULL;
-	data->shminfo.shmid = -1;
+	data->slots[0].info.shmid = -1;
+	data->slots[1].info.shmid = -1;
+	if(pthread_mutex_init(&data->lock, NULL) != 0) {
+		free(data);
+		return NULL;
+	}
+	if(pthread_cond_init(&data->presented, NULL) != 0) {
+		pthread_mutex_destroy(&data->lock);
+		free(data);
+		return NULL;
+	}
 
 	data->display = XOpenDisplay(NULL);
 	if(!data->display) {
 		fprintf(stderr, "Cannot open X11 display (is DISPLAY set?)\n");
+		pthread_cond_destroy(&data->presented);
+		pthread_mutex_destroy(&data->lock);
 		free(data);
 		return NULL;
 	}
 
 	data->use_shm = XShmQueryExtension(data->display) ? 1 : 0;
+	if(data->use_shm) {
+		int base = XShmGetEventBase(data->display);
+
+		data->shm_event_base = base >= 0 ? base + ShmCompletion : 0;
+		if(!data->shm_event_base)
+			data->use_shm = 0;
+	}
 
 	attrs.background_pixel = 0;
 	attrs.event_mask = ExposureMask | StructureNotifyMask;
@@ -396,14 +498,20 @@ void xhandler_resize(struct xdata *data, unsigned int width, unsigned int height
 		return;
 	}
 
+	pthread_mutex_lock(&data->lock);
 	set_source_size(data, width, height, swap_rb);
+	pthread_mutex_unlock(&data->lock);
 }
 
 void xhandler_set_max_size(struct xdata *data, unsigned int max_width, unsigned int max_height) {
 	if(!data)
 		return;
-	if(data->max_width == max_width && data->max_height == max_height)
+
+	pthread_mutex_lock(&data->lock);
+	if(data->max_width == max_width && data->max_height == max_height) {
+		pthread_mutex_unlock(&data->lock);
 		return;
+	}
 
 	data->max_width = max_width;
 	data->max_height = max_height;
@@ -411,19 +519,34 @@ void xhandler_set_max_size(struct xdata *data, unsigned int max_width, unsigned 
 	 * image while a portal stream runs - and this makes sure that upload
 	 * happens even when the next frame carries no damage. */
 	data->repaint = 1;
+	pthread_mutex_unlock(&data->lock);
 }
 
-int xhandler_scaled(const struct xdata *data) {
-	return data ? data->scaled : 0;
+int xhandler_scaled(struct xdata *data) {
+	int scaled;
+
+	if(!data)
+		return 0;
+	pthread_mutex_lock(&data->lock);
+	scaled = data->scaled;
+	pthread_mutex_unlock(&data->lock);
+	return scaled;
 }
 
-int xhandler_repaint_pending(const struct xdata *data) {
-	return data ? data->repaint : 0;
+int xhandler_repaint_pending(struct xdata *data) {
+	int repaint;
+
+	if(!data)
+		return 0;
+	pthread_mutex_lock(&data->lock);
+	repaint = data->repaint;
+	pthread_mutex_unlock(&data->lock);
+	return repaint;
 }
 
-int xhandler_upload(struct xdata *data, const void *pixels, uint32_t size, int32_t stride,
-		    int src_x, int src_y, unsigned int width, unsigned int height,
-		    int transform) {
+static int upload_locked(struct xdata *data, const void *pixels, uint32_t size,
+			 int32_t stride, int src_x, int src_y,
+			 unsigned int width, unsigned int height, int transform) {
 	int rotated;
 	unsigned int out_w, out_h;
 
@@ -440,9 +563,12 @@ int xhandler_upload(struct xdata *data, const void *pixels, uint32_t size, int32
 	/* Applies a quality change and keeps the window in sync with the frame. */
 	set_source_size(data, out_w, out_h, data->swap_rb);
 
+	if(data->use_shm)
+		wait_slot_locked(data, &data->slots[data->back]);
 	if(!data->image || !data->buffer)
 		return -1;
 
+	data->full_frame = 1;
 	if(data->scaled)
 		return image_convert_scaled((unsigned char *) data->buffer,
 					    data->width, data->height,
@@ -458,15 +584,123 @@ int xhandler_upload(struct xdata *data, const void *pixels, uint32_t size, int32
 			     data->swap_rb, transform);
 }
 
-void xhandler_present(struct xdata *data, int x, int y, unsigned int width, unsigned int height) {
+static int upload_damage_locked(struct xdata *data, const void *pixels, uint32_t size,
+				int32_t stride, int src_x, int src_y,
+				unsigned int width, unsigned int height, int transform,
+				const struct frame_rect *damage, struct frame_rect *present) {
+	int sx0, sy0, sx1, sy1;
+	unsigned int dx0, dy0, dx1, dy1;
+
+	if(!data || !data->display || stride <= 0 || !pixels || !damage || !present)
+		return -1;
+	if(width == 0 || height == 0 || damage->width == 0 || damage->height == 0)
+		return -1;
+	/* Only the unrotated downscale path has a simple rectangle mapping. */
+	if(transform != 0)
+		return -1;
+
+	set_source_size(data, width, height, data->swap_rb);
+	/* A geometry change reallocated the images; only a full upload may
+	 * fill them. */
+	if(data->repaint || !data->scaled || !data->image || !data->buffer)
+		return -1;
+
+	if(data->use_shm)
+		wait_slot_locked(data, &data->slots[data->back]);
+
+	sx0 = damage->x - src_x;
+	sy0 = damage->y - src_y;
+	sx1 = damage->x + (int) damage->width - src_x;
+	sy1 = damage->y + (int) damage->height - src_y;
+	if(sx0 < 0)
+		sx0 = 0;
+	if(sy0 < 0)
+		sy0 = 0;
+	if(sx1 > (int) width)
+		sx1 = (int) width;
+	if(sy1 > (int) height)
+		sy1 = (int) height;
+	if(sx1 <= sx0 || sy1 <= sy0)
+		return -1;
+
+	dx0 = (unsigned int) ((uint64_t) (unsigned int) sx0 * data->width / width);
+	dy0 = (unsigned int) ((uint64_t) (unsigned int) sy0 * data->height / height);
+	dx1 = (unsigned int) (((uint64_t) (unsigned int) sx1 * data->width + width - 1) / width);
+	dy1 = (unsigned int) (((uint64_t) (unsigned int) sy1 * data->height + height - 1) / height);
+	/* The box filter may mix in a neighbouring source pixel. */
+	if(dx0 > 0)
+		dx0--;
+	if(dy0 > 0)
+		dy0--;
+	if(dx1 < data->width)
+		dx1++;
+	if(dy1 < data->height)
+		dy1++;
+	if(dx1 > data->width)
+		dx1 = data->width;
+	if(dy1 > data->height)
+		dy1 = data->height;
+	if(dx1 <= dx0 || dy1 <= dy0)
+		return -1;
+
+	if(image_convert_scaled_region((unsigned char *) data->buffer,
+				       data->width, data->height,
+				       (size_t) data->width * 4,
+				       dx0, dy0, dx1, dy1,
+				       pixels, size, stride,
+				       src_x, src_y, width, height,
+				       data->swap_rb, transform) != 0)
+		return -1;
+
+	data->full_frame = 0;
+	present->x = (int) dx0;
+	present->y = (int) dy0;
+	present->width = dx1 - dx0;
+	present->height = dy1 - dy0;
+	return 0;
+}
+
+int xhandler_upload(struct xdata *data, const void *pixels, uint32_t size, int32_t stride,
+		    int src_x, int src_y, unsigned int width, unsigned int height,
+		    int transform) {
+	int ret;
+
+	if(!data)
+		return -1;
+	pthread_mutex_lock(&data->lock);
+	ret = upload_locked(data, pixels, size, stride, src_x, src_y,
+			    width, height, transform);
+	pthread_mutex_unlock(&data->lock);
+	return ret;
+}
+
+int xhandler_upload_damage(struct xdata *data, const void *pixels, uint32_t size,
+			   int32_t stride, int src_x, int src_y,
+			   unsigned int width, unsigned int height, int transform,
+			   const struct frame_rect *damage, struct frame_rect *present) {
+	int ret;
+
+	if(!data)
+		return -1;
+	pthread_mutex_lock(&data->lock);
+	ret = upload_damage_locked(data, pixels, size, stride, src_x, src_y,
+				   width, height, transform, damage, present);
+	pthread_mutex_unlock(&data->lock);
+	return ret;
+}
+
+static void present_locked(struct xdata *data, int x, int y,
+			   unsigned int width, unsigned int height) {
 	int max_w, max_h;
 
-	if(!data || !data->image || !data->display)
+	if(!data->image || !data->display)
 		return;
 
 	/* A new image or window size needs one full repaint; a damage rectangle
-	 * computed for the previous size must not be used. */
-	if(data->repaint) {
+	 * computed for the previous size must not be used.  A partial upload
+	 * leaves the rest of the back slot stale, so it may not be presented in
+	 * full. */
+	if(data->repaint && data->full_frame) {
 		x = 0;
 		y = 0;
 		width = data->width;
@@ -501,29 +735,51 @@ void xhandler_present(struct xdata *data, int x, int y, unsigned int width, unsi
 	if(width == 0 || height == 0)
 		return;
 
-	if(data->shm_attached) {
+	if(data->use_shm) {
+		struct xshm_slot *slot = &data->slots[data->back];
+
+		wait_slot_locked(data, slot);
 		/*
-		 * XShmPutImage copies from the shared segment inside the server;
-		 * after XSync() the segment can be reused for the next frame.
+		 * send_event is what makes the server report when it is done
+		 * reading the segment; until then the slot must not be touched,
+		 * so the next frame goes into the other one.
 		 */
 		XShmPutImage(data->display, data->window,
 			     DefaultGC(data->display, DefaultScreen(data->display)),
-			     data->image, x, y, x, y, width, height, False);
-		XSync(data->display, False);
+			     slot->image, x, y, x, y, width, height, True);
+		slot->busy = 1;
+		advance_back(data);
+		XFlush(data->display);
 	} else {
 		XPutImage(data->display, data->window,
 			  DefaultGC(data->display, DefaultScreen(data->display)),
 			  data->image, x, y, x, y, width, height);
+		advance_back(data);
 		XFlush(data->display);
 	}
-	data->repaint = 0;
+	if(data->repaint && data->full_frame)
+		data->repaint = 0;
+}
+
+void xhandler_present(struct xdata *data, int x, int y,
+		      unsigned int width, unsigned int height) {
+	if(!data)
+		return;
+	pthread_mutex_lock(&data->lock);
+	present_locked(data, x, y, width, height);
+	pthread_mutex_unlock(&data->lock);
 }
 
 void xhandler_draw(struct xdata *data, const void *pixels, uint32_t size, int32_t stride,
 		   int src_x, int src_y, unsigned int width, unsigned int height,
 		   int transform) {
-	if(xhandler_upload(data, pixels, size, stride, src_x, src_y, width, height, transform) == 0)
-		xhandler_present(data, 0, 0, data->width, data->height);
+	if(!data)
+		return;
+	pthread_mutex_lock(&data->lock);
+	if(upload_locked(data, pixels, size, stride, src_x, src_y,
+			 width, height, transform) == 0)
+		present_locked(data, 0, 0, data->width, data->height);
+	pthread_mutex_unlock(&data->lock);
 }
 
 /*
@@ -537,15 +793,16 @@ void xhandler_set_mapped(struct xdata *data, int mapped) {
 		return;
 
 	mapped = mapped ? 1 : 0;
-	if(data->mapped == mapped)
-		return;
-
-	if(mapped)
-		XMapWindow(data->display, data->window);
-	else
-		XUnmapWindow(data->display, data->window);
-	data->mapped = mapped;
-	XFlush(data->display);
+	pthread_mutex_lock(&data->lock);
+	if(data->mapped != mapped) {
+		if(mapped)
+			XMapWindow(data->display, data->window);
+		else
+			XUnmapWindow(data->display, data->window);
+		data->mapped = mapped;
+		XFlush(data->display);
+	}
+	pthread_mutex_unlock(&data->lock);
 }
 
 void xhandler_set_visible(struct xdata *data, int visible) {
@@ -553,6 +810,7 @@ void xhandler_set_visible(struct xdata *data, int visible) {
 		return;
 
 	visible = visible ? 1 : 0;
+	pthread_mutex_lock(&data->lock);
 	set_cardinal(data->display, data->window, "_NET_WM_WINDOW_OPACITY",
 		     visible ? 0xffffffffUL : 0);
 	/* Shown windows accept the pointer so the compositor can drag them;
@@ -562,6 +820,23 @@ void xhandler_set_visible(struct xdata *data, int visible) {
 		XRaiseWindow(data->display, data->window);
 	data->visible = visible;
 	XFlush(data->display);
+	pthread_mutex_unlock(&data->lock);
+}
+
+/* The server released a segment; the next frame can use it again. */
+static void handle_shm_completion(struct xdata *data, XShmCompletionEvent *event) {
+	int i;
+
+	pthread_mutex_lock(&data->lock);
+	for(i = 0; i < 2; i++) {
+		if(data->slots[i].attached &&
+		   (ShmSeg) data->slots[i].info.shmid == event->shmseg) {
+			data->slots[i].busy = 0;
+			data->shm_completions++;
+			pthread_cond_broadcast(&data->presented);
+		}
+	}
+	pthread_mutex_unlock(&data->lock);
 }
 
 void xhandler_routine(struct xdata *data) {
@@ -572,6 +847,15 @@ void xhandler_routine(struct xdata *data) {
 		XEvent ev;
 
 		XNextEvent(data->display, &ev);
+		if(data->use_shm && ev.type == data->shm_event_base) {
+			handle_shm_completion(data, (XShmCompletionEvent *) &ev);
+		} else if(ev.type == Expose) {
+			/* The server discarded the window contents (unmap, no
+			 * backing store): the next frame must repaint in full. */
+			pthread_mutex_lock(&data->lock);
+			data->repaint = 1;
+			pthread_mutex_unlock(&data->lock);
+		}
 	}
 }
 
@@ -585,5 +869,7 @@ void xhandler_destroy(struct xdata *data) {
 			XDestroyWindow(data->display, data->window);
 		XCloseDisplay(data->display);
 	}
+	pthread_cond_destroy(&data->presented);
+	pthread_mutex_destroy(&data->lock);
 	free(data);
 }

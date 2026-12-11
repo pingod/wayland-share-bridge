@@ -9,8 +9,10 @@
  * the two orders).
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <spa/debug/types.h>
@@ -20,6 +22,26 @@
 #include <spa/utils/result.h>
 
 #include "pipewire_handler.h"
+
+static void set_lost(struct pdata *data) {
+	pthread_mutex_lock(&data->lock);
+	data->lost = 1;
+	pthread_mutex_unlock(&data->lock);
+}
+
+/* The setup failed; wake phandler_init() so it reports the error at once. */
+static void set_failed(struct pdata *data) {
+	pthread_mutex_lock(&data->lock);
+	data->failed = 1;
+	pthread_cond_broadcast(&data->node_seen);
+	pthread_mutex_unlock(&data->lock);
+}
+
+static void mark_node_seen(struct pdata *data) {
+	pthread_mutex_lock(&data->lock);
+	pthread_cond_broadcast(&data->node_seen);
+	pthread_mutex_unlock(&data->lock);
+}
 
 static void stream_param_changed(void *dat, uint32_t id, const struct spa_pod *param) {
 	struct pdata *data = (struct pdata *) dat;
@@ -55,8 +77,8 @@ static void stream_param_changed(void *dat, uint32_t id, const struct spa_pod *p
 		fprintf(stderr, "Unsupported pixel format: %s (only xRGB/RGBx/ARGB/BGRA are supported)\n",
 			spa_debug_type_find_name(spa_type_video_format, raw->format));
 		/* Without a usable format the mirror would stay black forever. */
-		data->failed = 1;
-		data->lost = 1;
+		set_failed(data);
+		set_lost(data);
 		return;
 	}
 
@@ -100,10 +122,10 @@ static void stream_state_changed(void *dat, enum pw_stream_state old, enum pw_st
 
 	if(state == PW_STREAM_STATE_ERROR) {
 		fprintf(stderr, "PipeWire stream error: %s\n", error ? error : "unknown error");
-		data->lost = 1;
+		set_lost(data);
 	} else if(state == PW_STREAM_STATE_UNCONNECTED && old >= PW_STREAM_STATE_PAUSED) {
 		fprintf(stderr, "PipeWire stream disconnected\n");
-		data->lost = 1;
+		set_lost(data);
 	}
 }
 
@@ -125,7 +147,7 @@ static void init_stream(struct pdata *data, const char *serial) {
 	data->stream = pw_stream_new(data->core, "wayland-share-bridge", props);
 	if(!data->stream) {
 		fprintf(stderr, "Cannot create the PipeWire stream\n");
-		data->failed = 1;
+		set_failed(data);
 		return;
 	}
 	pw_stream_add_listener(data->stream, &data->stream_listener, &stream_events, data);
@@ -150,8 +172,10 @@ static void init_stream(struct pdata *data, const char *serial) {
 			     PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
 			     params, 1) < 0) {
 		fprintf(stderr, "Cannot connect the PipeWire stream\n");
-		data->failed = 1;
+		set_failed(data);
+		return;
 	}
+	mark_node_seen(data);
 }
 
 static void registry_global(void *dat, uint32_t id, uint32_t permissions, const char *type, uint32_t version, const struct spa_dict *props) {
@@ -168,7 +192,7 @@ static void registry_global(void *dat, uint32_t id, uint32_t permissions, const 
 	serial = spa_dict_lookup_item(props, PW_KEY_OBJECT_SERIAL);
 	if(!serial || !serial->value) {
 		fprintf(stderr, "PipeWire node %u has no object.serial\n", id);
-		data->failed = 1;
+		set_failed(data);
 		return;
 	}
 
@@ -182,17 +206,27 @@ static const struct pw_registry_events registry_events = {
 
 struct pdata *phandler_init(int fd, uint32_t node_id, struct xdata *xdata) {
 	struct pdata *data;
-	int dup_fd, ready = 0, i;
+	struct timespec deadline;
+	int dup_fd, ready = 0;
 
 	data = calloc(1, sizeof(struct pdata));
 	if(!data)
 		return NULL;
+	if(pthread_mutex_init(&data->lock, NULL) != 0) {
+		free(data);
+		return NULL;
+	}
+	if(pthread_cond_init(&data->node_seen, NULL) != 0) {
+		pthread_mutex_destroy(&data->lock);
+		free(data);
+		return NULL;
+	}
 
 	/* PipeWire closes the descriptor it is given, so hand it a duplicate
 	 * and leave the portal's fd to the caller. */
 	dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
 	if(dup_fd < 0) {
-		free(data);
+		phandler_destroy(data);
 		return NULL;
 	}
 
@@ -203,7 +237,7 @@ struct pdata *phandler_init(int fd, uint32_t node_id, struct xdata *xdata) {
 	data->loop = pw_thread_loop_new("pipewire thread", NULL);
 	if(!data->loop) {
 		close(dup_fd);
-		free(data);
+		phandler_destroy(data);
 		return NULL;
 	}
 
@@ -212,7 +246,8 @@ struct pdata *phandler_init(int fd, uint32_t node_id, struct xdata *xdata) {
 		pw_thread_loop_unlock(data->loop);
 		close(dup_fd);
 		pw_thread_loop_destroy(data->loop);
-		free(data);
+		data->loop = NULL;
+		phandler_destroy(data);
 		return NULL;
 	}
 
@@ -245,14 +280,17 @@ struct pdata *phandler_init(int fd, uint32_t node_id, struct xdata *xdata) {
 
 	/* Wait for the registry to deliver the node, so a failed
 	 * OpenPipeWireRemote becomes a visible error instead of a black
-	 * "sharing" window that never updates. */
-	for(i = 0; i < 40 && !ready; i++) {
-		pw_thread_loop_lock(data->loop);
-		ready = data->stream != NULL || data->failed;
-		pw_thread_loop_unlock(data->loop);
-		if(!ready)
-			usleep(50 * 1000);
+	 * "sharing" window that never updates.  The PipeWire thread wakes us
+	 * as soon as the node is there or the setup failed. */
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += 2;
+	pthread_mutex_lock(&data->lock);
+	while(!data->stream && !data->failed) {
+		if(pthread_cond_timedwait(&data->node_seen, &data->lock, &deadline) != 0)
+			break;
 	}
+	ready = data->stream != NULL || data->failed;
+	pthread_mutex_unlock(&data->lock);
 	if(!ready) {
 		fprintf(stderr, "The portal node did not appear\n");
 		phandler_destroy(data);
@@ -270,12 +308,22 @@ struct pdata *phandler_init(int fd, uint32_t node_id, struct xdata *xdata) {
 }
 
 int phandler_connection_lost(struct pdata *data) {
-	return data ? data->lost : 0;
+	int lost;
+
+	if(!data)
+		return 0;
+	pthread_mutex_lock(&data->lock);
+	lost = data->lost;
+	pthread_mutex_unlock(&data->lock);
+	return lost;
 }
 
 void phandler_clear_connection_lost(struct pdata *data) {
-	if(data)
-		data->lost = 0;
+	if(!data)
+		return;
+	pthread_mutex_lock(&data->lock);
+	data->lost = 0;
+	pthread_mutex_unlock(&data->lock);
 }
 
 void phandler_destroy(struct pdata *data) {
@@ -294,5 +342,7 @@ void phandler_destroy(struct pdata *data) {
 		pw_context_destroy(data->context);
 	if(data->loop)
 		pw_thread_loop_destroy(data->loop);
+	pthread_cond_destroy(&data->node_seen);
+	pthread_mutex_destroy(&data->lock);
 	free(data);
 }

@@ -123,13 +123,6 @@ static struct {
 	.frame_interval_ms = FRAME_INTERVAL_MS,
 };
 
-static uint32_t now_ms(void) {
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint32_t) (ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL);
-}
-
 /* The tray queries the screen and the window list back to back; reuse one
  * compositor roundtrip instead of doing two. */
 #define LIST_TTL_MS 50
@@ -388,7 +381,13 @@ static void frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *fram
 
 	(void) data;
 	if(cap.xdata && cap.data) {
-		int force, scaled;
+		int force, scaled, uploaded = 0;
+		struct frame_rect present;
+
+		present.x = 0;
+		present.y = 0;
+		present.width = 0;
+		present.height = 0;
 
 		/* src_* is the size asked for, which is not the mirror size once a
 		 * quality preset caps it. */
@@ -404,23 +403,45 @@ static void frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *fram
 		 * allocated buffer is different: the part the compositor does not
 		 * damage was never shown, and after a resize that is most of the
 		 * window, so the first frame into it is always presented in full.
-		 * A scaled mirror cannot map damage rectangles either.
+		 * A scaled mirror re-filters only the damaged area, which keeps a
+		 * moving cursor from costing a full 4K downscale.
 		 */
 		if(force || cap.frame_damage || !cap.damage_seen) {
-			if(xhandler_upload(cap.xdata, cap.data, (uint32_t) cap.data_size,
-					   cap.width * 4, cap.crop_x, cap.crop_y,
-					   cap.crop_w, cap.crop_h, cap.transform) == 0) {
-				if(cap.transform == 0 && !force &&
-				   !scaled && cap.damage_seen && cap.frame_damage) {
-					xhandler_present(cap.xdata,
-							 cap.damage_x - cap.crop_x,
-							 cap.damage_y - cap.crop_y,
-							 (unsigned int) cap.damage_w,
-							 (unsigned int) cap.damage_h);
+			if(!force && scaled && cap.transform == 0 &&
+			   cap.damage_seen && cap.frame_damage) {
+				struct frame_rect damage;
+
+				damage.x = cap.damage_x;
+				damage.y = cap.damage_y;
+				damage.width = (unsigned int) cap.damage_w;
+				damage.height = (unsigned int) cap.damage_h;
+				uploaded = xhandler_upload_damage(cap.xdata, cap.data,
+						(uint32_t) cap.data_size, cap.width * 4,
+						cap.crop_x, cap.crop_y,
+						cap.crop_w, cap.crop_h, cap.transform,
+						&damage, &present) == 0;
+			}
+			if(!uploaded && xhandler_upload(cap.xdata, cap.data,
+					(uint32_t) cap.data_size, cap.width * 4,
+					cap.crop_x, cap.crop_y,
+					cap.crop_w, cap.crop_h, cap.transform) == 0) {
+				if(cap.transform == 0 && !force && !scaled &&
+				   cap.damage_seen && cap.frame_damage) {
+					present.x = cap.damage_x - cap.crop_x;
+					present.y = cap.damage_y - cap.crop_y;
+					present.width = (unsigned int) cap.damage_w;
+					present.height = (unsigned int) cap.damage_h;
 				} else {
-					xhandler_present(cap.xdata, 0, 0,
-							 cap.xdata->width, cap.xdata->height);
+					present.x = 0;
+					present.y = 0;
+					present.width = cap.xdata->width;
+					present.height = cap.xdata->height;
 				}
+				uploaded = 1;
+			}
+			if(uploaded) {
+				xhandler_present(cap.xdata, present.x, present.y,
+						 present.width, present.height);
 				cap.need_full_present = 0;
 			}
 		}

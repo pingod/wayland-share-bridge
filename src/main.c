@@ -61,13 +61,6 @@ static uint32_t g_tray_retry_ms;
 
 static void clear_sharing_state(void);
 
-static uint32_t now_ms(void) {
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint32_t) (ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL);
-}
-
 /*
  * Hyprland ignores _NET_WM_WINDOW_OPACITY for XWayland windows, so the window
  * is hidden with a window rule instead.  Re-evaluating a rule with the same

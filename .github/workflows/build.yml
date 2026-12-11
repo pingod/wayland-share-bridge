@@ -14,13 +14,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y meson ninja-build libdbus-1-dev \
             libpipewire-0.3-dev libwayland-dev libwayland-bin \
-            libx11-dev libxext-dev libxfixes-dev
+            libx11-dev libxext-dev libxfixes-dev xvfb dbus
       - name: Build
         run: |
           meson setup build -Dwerror=true
           ninja -C build
       - name: Test
         run: meson test -C build --print-errorlogs
+      - name: X11 test under Xvfb
+        run: xvfb-run -a meson test -C build x11 --print-errorlogs
       - name: Install (smoke test)
         run: DESTDIR="$PWD/install" ninja -C build install
 
@@ -33,10 +35,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y meson ninja-build libdbus-1-dev \
             libpipewire-0.3-dev libwayland-dev libwayland-bin \
-            libx11-dev libxext-dev libxfixes-dev
+            libx11-dev libxext-dev libxfixes-dev xvfb dbus
       - name: Build with ASan/UBSan
         run: |
           meson setup build-asan -Db_sanitize=address,undefined -Db_lundef=false
           ninja -C build-asan
       - name: Test under sanitizers
         run: meson test -C build-asan --print-errorlogs
+      - name: X11 test under Xvfb
+        run: xvfb-run -a meson test -C build-asan x11 --print-errorlogs
