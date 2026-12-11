@@ -947,7 +947,10 @@ int main(int argc, char *argv[]) {
 			count++;
 		}
 
-		if(poll(polls, count, g_direct ? 16 : 200) < 0) {
+		/* 16 ms pacing only while a direct capture is running; an idle bridge
+		 * does not need 60 wakeups per second. */
+		if(poll(polls, count,
+			 (g_direct && direct_active && wlcap_active()) ? 16 : 200) < 0) {
 			if(errno == EINTR)
 				continue;	/* SIGHUP/SIGTERM: handled at the top */
 			fprintf(stderr, "poll() failed: %s\n", strerror(errno));
@@ -1110,7 +1113,10 @@ int main(int argc, char *argv[]) {
 	if(ddata)
 		dhandler_close_session(ddata);
 	wlcap_stop();
-	exit_code = 0;
+	/* Only a requested stop is a clean exit: the fatal paths break out of the
+	 * loop with `running` still set, and systemd restarts on a non-zero code. */
+	if(!running)
+		exit_code = 0;
 
 out:
 	if(g_tray) {
